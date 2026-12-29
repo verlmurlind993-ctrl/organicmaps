@@ -1,0 +1,24 @@
+name: My APK
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 100
+      - run: git submodule update --init --recursive --depth 1
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: ./configure.sh
+      - run: echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
+      - run: ./gradlew assembleWebDebug -Parm64
+        working-directory: android
+        env:
+          JAVA_HOME: /usr/lib/jvm/temurin-21-jdk-amd64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: my-apk
+          path: android/app/build/outputs/apk/web/debug/*.apk
