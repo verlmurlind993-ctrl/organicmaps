@@ -12,7 +12,6 @@ jobs:
       - run: git submodule update --init --recursive --depth 1
       - run: sudo rm -rf /usr/share/dotnet /opt/ghc
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
-      - run: ./configure.sh
       - run: echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
       - run: ./gradlew assembleWebDebug -Parm64
         working-directory: android
