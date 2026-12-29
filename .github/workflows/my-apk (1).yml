@@ -1,0 +1,328 @@
+name: My APK
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 100
+      - run: git submodule update --init --recursive --depth 1
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
+      - name: Add my stop screen
+        run: |
+          mkdir -p android/app/src/webDebug/java/app/organicmaps/stop
+          cat > android/app/src/webDebug/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <application>
+              <activity android:name="app.organicmaps.stop.StopActivity"
+                  android:label="Моя остановка" android:exported="false">
+              </activity>
+              <service android:name="app.organicmaps.stop.StopActivity$AlarmService"
+                  android:foregroundServiceType="location" android:exported="false"/>
+              <provider android:name="app.organicmaps.stop.StopButton"
+                  android:authorities="${applicationId}.stopbutton" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > android/app/src/webDebug/java/app/organicmaps/stop/StopActivity.java <<'EOF'
+          package app.organicmaps.stop;
+
+          import android.Manifest;
+          import android.app.*;
+          import android.content.*;
+          import android.location.*;
+          import android.media.AudioAttributes;
+          import android.os.*;
+          import android.widget.*;
+          import java.util.*;
+          import org.json.*;
+
+          public class StopActivity extends Activity {
+            private EditText search;
+            private TextView chosen;
+
+            @Override
+            protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(48, 96, 48, 48);
+              search = new EditText(this);
+              search.setHint("Часть названия вашей остановки");
+              chosen = new TextView(this);
+              chosen.setText(prefs().getString("title", "Остановка не выбрана"));
+              box.addView(search);
+              box.addView(button("Найти остановку", () -> findStops()));
+              box.addView(chosen);
+              box.addView(button("Старт", () -> start()));
+              box.addView(button("Стоп", () -> stopService(new Intent(this, AlarmService.class))));
+              setContentView(box);
+              if (Build.VERSION.SDK_INT >= 23)
+                requestPermissions(new String[] {Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    "android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+
+            private Button button(String text, Runnable action) {
+              Button b = new Button(this);
+              b.setText(text);
+              b.setOnClickListener(v -> action.run());
+              return b;
+            }
+
+            private SharedPreferences prefs() { return getSharedPreferences("stop", MODE_PRIVATE); }
+
+            private void toast(String text) { Toast.makeText(this, text, Toast.LENGTH_LONG).show(); }
+
+            private Location here() {
+              Location best = null;
+              try {
+                LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
+                for (String p : lm.getProviders(true)) {
+                  Location l = lm.getLastKnownLocation(p);
+                  if (l != null && (best == null || l.getTime() > best.getTime())) best = l;
+                }
+              } catch (SecurityException e) {}
+              return best;
+            }
+
+            private interface Result { void use(JSONArray a) throws Exception; }
+
+            private void load(String query, Result result) {
+              toast("Загружаю...");
+              new Thread(() -> {
+                try {
+                  java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(
+                      "https://overpass-api.de/api/interpreter?data="
+                      + java.net.URLEncoder.encode("[out:json];" + query, "UTF-8")).openConnection();
+                  c.setRequestProperty("User-Agent", "MyStop/1.0");
+                  String body = new Scanner(c.getInputStream(), "UTF-8").useDelimiter("\\A").next();
+                  JSONArray a = new JSONObject(body).getJSONArray("elements");
+                  runOnUiThread(() -> {
+                    try { result.use(a); } catch (Exception e) { toast("Ошибка данных"); }
+                  });
+                } catch (Exception e) {
+                  runOnUiThread(() -> toast("Не загрузилось, попробуйте ещё раз"));
+                }
+              }).start();
+            }
+
+            private void findStops() {
+              Location me = here();
+              if (me == null) { toast("Сначала откройте карты и найдите своё место"); return; }
+              String part = search.getText().toString().replace("\"", "").replace("\\", "").trim();
+              String around = "(around:20000," + me.getLatitude() + "," + me.getLongitude() + ")";
+              String f = "[name~\"" + part + "\",i]" + around + ";";
+              load("(node[highway=bus_stop]" + f + "node[public_transport]" + f
+                  + "node[railway=tram_stop]" + f + ");out;", a -> {
+                TreeSet<String> set = new TreeSet<>();
+                for (int i = 0; i < a.length(); i++)
+                  set.add(a.getJSONObject(i).getJSONObject("tags").getString("name"));
+                if (set.isEmpty()) { toast("Ничего не найдено"); return; }
+                String[] names = set.toArray(new String[0]);
+                new AlertDialog.Builder(this).setTitle("Ваша остановка")
+                    .setItems(names, (d, i) -> findRoutes(names[i], around)).show();
+              });
+            }
+
+            private void findRoutes(String name, String around) {
+              load("node[name=\"" + name.replace("\"", "\\\"") + "\"]" + around + "->.s;"
+                  + "rel(bn.s)[type=route];out body;node(r);out body;", a -> {
+                Map<Long, JSONObject> nodes = new HashMap<>();
+                for (int i = 0; i < a.length(); i++) {
+                  JSONObject o = a.getJSONObject(i);
+                  if (o.getString("type").equals("node")) nodes.put(o.getLong("id"), o);
+                }
+                List<String> titles = new ArrayList<>();
+                List<JSONObject[]> pairs = new ArrayList<>();
+                for (int i = 0; i < a.length(); i++) {
+                  JSONObject r = a.getJSONObject(i);
+                  if (!r.getString("type").equals("relation")) continue;
+                  for (String role : new String[] {"platform", "stop"}) {
+                    JSONObject prev = null;
+                    boolean found = false;
+                    JSONArray members = r.getJSONArray("members");
+                    for (int j = 0; j < members.length() && !found; j++) {
+                      JSONObject m = members.getJSONObject(j);
+                      JSONObject n = nodes.get(m.getLong("ref"));
+                      if (n == null || !m.getString("role").startsWith(role)) continue;
+                      if (name.equals(tag(n, "name"))) {
+                        found = true;
+                        if (prev != null) {
+                          titles.add(tag(r, "name") + "\nПеред вашей: " + tag(prev, "name"));
+                          pairs.add(new JSONObject[] {prev, n});
+                        }
+                      }
+                      prev = n;
+                    }
+                    if (found) break;
+                  }
+                }
+                if (titles.isEmpty()) { toast("Для этой остановки нет маршрутов в карте"); return; }
+                new AlertDialog.Builder(this).setTitle("Маршрут и направление")
+                    .setItems(titles.toArray(new String[0]), (d, i) -> {
+                      try {
+                        JSONObject p = pairs.get(i)[0], t = pairs.get(i)[1];
+                        String title = name + "\n" + titles.get(i);
+                        prefs().edit().putString("title", title)
+                            .putString("data", p.getDouble("lat") + " " + p.getDouble("lon") + " "
+                                + t.getDouble("lat") + " " + t.getDouble("lon")).apply();
+                        chosen.setText(title);
+                      } catch (JSONException e) { toast("Ошибка данных"); }
+                    }).show();
+              });
+            }
+
+            private static String tag(JSONObject o, String key) {
+              JSONObject t = o.optJSONObject("tags");
+              return t == null ? "" : t.optString(key);
+            }
+
+            private void start() {
+              if (!prefs().contains("data")) { toast("Сначала выберите остановку"); return; }
+              if (Build.VERSION.SDK_INT >= 23
+                  && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != 0) {
+                toast("Разрешите точную геолокацию в настройках");
+                return;
+              }
+              Intent i = new Intent(this, AlarmService.class);
+              if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+              else startService(i);
+              toast("Слежу за остановкой");
+            }
+
+            public static class AlarmService extends Service implements LocationListener {
+              private double[] p = new double[4];
+
+              @Override
+              public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public int onStartCommand(Intent i, int flags, int id) {
+                String[] s = getSharedPreferences("stop", MODE_PRIVATE).getString("data", "").split(" ");
+                if (Build.VERSION.SDK_INT >= 26) {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel(
+                      "stop_wait", "Слежение", NotificationManager.IMPORTANCE_LOW));
+                  nm.createNotificationChannel(new NotificationChannel(
+                      "stop_alert", "Моя остановка", NotificationManager.IMPORTANCE_HIGH));
+                }
+                startForeground(71, note("stop_wait", "Жду предыдущую остановку"));
+                try {
+                  for (int k = 0; k < 4; k++) p[k] = Double.parseDouble(s[k]);
+                  LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
+                  lm.removeUpdates(this);
+                  lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, this);
+                } catch (Exception e) {
+                  stopSelf();
+                }
+                return START_STICKY;
+              }
+
+              private Notification note(String channel, String text) {
+                Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                    ? new Notification.Builder(this, channel) : new Notification.Builder(this);
+                return b.setSmallIcon(android.R.drawable.ic_dialog_map)
+                    .setContentTitle("Моя остановка").setContentText(text)
+                    .setContentIntent(PendingIntent.getActivity(this, 0,
+                        new Intent(this, StopActivity.class), PendingIntent.FLAG_IMMUTABLE))
+                    .build();
+              }
+
+              @Override
+              public void onLocationChanged(Location here) {
+                if (here.getAccuracy() > 100) return;
+                float[] prev = new float[1], target = new float[1], gap = new float[1];
+                Location.distanceBetween(here.getLatitude(), here.getLongitude(), p[0], p[1], prev);
+                Location.distanceBetween(here.getLatitude(), here.getLongitude(), p[2], p[3], target);
+                Location.distanceBetween(p[0], p[1], p[2], p[3], gap);
+                if (prev[0] > 40 && target[0] > gap[0] * 0.6f) return;
+                getSystemService(NotificationManager.class)
+                    .notify(72, note("stop_alert", "Следующая остановка ваша!"));
+                ((Vibrator) getSystemService(VIBRATOR_SERVICE)).vibrate(
+                    new long[] {0, 800, 400, 800, 400, 800}, -1,
+                    new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build());
+                stopSelf();
+              }
+
+              @Override
+              public void onProviderEnabled(String s) {}
+              @Override
+              public void onProviderDisabled(String s) {}
+              @Override
+              public void onStatusChanged(String s, int i, Bundle b) {}
+
+              @Override
+              public void onDestroy() {
+                ((LocationManager) getSystemService(LOCATION_SERVICE)).removeUpdates(this);
+              }
+            }
+          }
+          EOF
+          cat > android/app/src/webDebug/java/app/organicmaps/stop/StopButton.java <<'EOF'
+          package app.organicmaps.stop;
+
+          import android.app.Activity;
+          import android.app.Application;
+          import android.content.*;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.*;
+          import android.widget.*;
+
+          public class StopButton extends ContentProvider implements Application.ActivityLifecycleCallbacks {
+            @Override
+            public boolean onCreate() {
+              ((Application) getContext().getApplicationContext()).registerActivityLifecycleCallbacks(this);
+              return true;
+            }
+
+            @Override
+            public void onActivityResumed(Activity a) {
+              if (!a.getClass().getSimpleName().equals("MwmActivity")) return;
+              View root = a.findViewById(android.R.id.content);
+              if (root.findViewWithTag("my_stop") != null) return;
+              Button b = new Button(a);
+              b.setTag("my_stop");
+              b.setText("Моя остановка");
+              b.setOnClickListener(v -> a.startActivity(new Intent(a, StopActivity.class)));
+              FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2, -2,
+                  Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+              p.topMargin = (int) (90 * a.getResources().getDisplayMetrics().density);
+              a.addContentView(b, p);
+            }
+
+            @Override public void onActivityCreated(Activity a, Bundle s) {}
+            @Override public void onActivityStarted(Activity a) {}
+            @Override public void onActivityPaused(Activity a) {}
+            @Override public void onActivityStopped(Activity a) {}
+            @Override public void onActivitySaveInstanceState(Activity a, Bundle s) {}
+            @Override public void onActivityDestroyed(Activity a) {}
+            @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+            @Override public String getType(Uri u) { return null; }
+            @Override public Uri insert(Uri u, ContentValues v) { return null; }
+            @Override public int delete(Uri u, String s, String[] a) { return 0; }
+            @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+          }
+          EOF
+      - run: ./gradlew assembleWebDebug -Parm64 -x :app:checkWebDebugApkPermissions
+        working-directory: android
+        env:
+          JAVA_HOME: /usr/lib/jvm/temurin-21-jdk-amd64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: my-apk
+          path: android/app/build/outputs/apk/web/debug/*.apk
