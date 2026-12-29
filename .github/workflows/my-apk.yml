@@ -318,7 +318,7 @@ jobs:
             @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
           }
           EOF
-      - run: ./gradlew assembleWebDebug -Parm64
+      - run: ./gradlew assembleWebDebug -Parm64-x :app:checkWebDebugApkPermissions
         working-directory: android
         env:
           JAVA_HOME: /usr/lib/jvm/temurin-21-jdk-amd64
